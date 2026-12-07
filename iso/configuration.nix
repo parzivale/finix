@@ -15,11 +15,16 @@
 let
   kernel = config.boot.kernelPackages.kernel;
 
-  # kernel modules required in the initrd to mount the store
+  # kernel modules loaded in the initrd: mounting the store, and the hardware
+  # clock - without it the clock starts at 2000-01-01 and tls fails
   storeModules = [
     "squashfs"
     "loop"
-  ];
+  ]
+  ++ lib.optional pkgs.stdenv.hostPlatform.isx86 "rtc_cmos";
+
+  # writable nix store on top of the squashfs
+  nixModules = [ "overlay" ];
 
   # wired network drivers - virtual machines and the most common nics
   networkModules = [
@@ -70,7 +75,7 @@ let
   # only ship the handful of kernel modules we actually need instead of the
   # whole (~100MB) module tree
   modulesClosure = pkgs.makeModulesClosure {
-    rootModules = storeModules ++ networkModules ++ inputModules;
+    rootModules = storeModules ++ nixModules ++ networkModules ++ inputModules;
     kernel = kernel.modules or kernel;
     firmware = config.hardware.firmware;
     allowMissing = true;
@@ -101,9 +106,21 @@ let
         __structuredAttrs = true;
       }
       ''
-        grep -vxF -f <(printf '%s\n' "''${exclude[@]}") $closure/store-paths > store-paths
+        printf '%s\n' "''${exclude[@]}" > exclude
+        grep -vxF -f exclude $closure/store-paths > store-paths
 
-        SOURCE_DATE_EPOCH=0 mksquashfs $(cat store-paths) $out \
+        # nix database registration for the store paths on the image. the
+        # excluded paths, and any references to them, are dropped so that the
+        # database stays consistent with what is actually in the store
+        awk 'NR == FNR { ex[$0] = 1; next }
+          {
+            path = $0; getline hash; getline size; getline deriver; getline n
+            refs = ""; count = 0
+            for (i = 0; i < n; i++) { getline ref; if (!(ref in ex)) { refs = refs ref "\n"; count++ } }
+            if (!(path in ex)) printf "%s\n%s\n%s\n%s\n%d\n%s", path, hash, size, deriver, count, refs
+          }' exclude $closure/registration > nix-path-registration
+
+        SOURCE_DATE_EPOCH=0 mksquashfs nix-path-registration $(cat store-paths) $out \
           -no-hardlinks -keep-as-directory -all-root -root-mode 0755 \
           -b 1M -comp xz -Xdict-size 100% ${lib.optionalString pkgs.stdenv.hostPlatform.isx86 "-Xbcj x86"} \
           -processors $NIX_BUILD_CORES
@@ -116,6 +133,33 @@ let
     cd root
     echo nix-store.squashfs | cpio -o -H newc --reproducible > $out
   '';
+
+  # a statically linked nix (cached by hydra) is a fraction of the size of the
+  # regular one, which drags in boost and icu (~50MB). the package also holds
+  # on to all its static libraries, so only the binary is kept
+  nixStatic =
+    let
+      nix = pkgs.pkgsStatic.nix;
+    in
+    pkgs.runCommand nix.name
+      {
+        nativeBuildInputs = [ pkgs.buildPackages.binutils-unwrapped ];
+        meta.mainProgram = "nix";
+        passthru = { inherit (nix) version; };
+      }
+      ''
+        mkdir -p $out/bin
+        old=$(dirname $(dirname $(readlink -f ${nix}/bin/nix)))
+        [ ''${#old} -eq ''${#out} ] || { echo "store path length mismatch"; exit 1; }
+
+        # point the self reference (nix's bin dir) at the new output
+        sed "s|$old|$out|g" ${nix}/bin/nix > $out/bin/nix
+        chmod +x $out/bin/nix
+        strip $out/bin/nix
+        for f in ${nix}/bin/*; do
+          [ "$(basename $f)" = nix ] || ln -s nix $out/bin/$(basename $f)
+        done
+      '';
 
   limine = pkgs.limine.override { buildCDs = true; };
 
@@ -181,6 +225,7 @@ in
     ../modules/finit
     ../modules/misc
     ../modules/networking
+    ../modules/nixos/ca.nix
     ../modules/nixos/ids.nix
     ../modules/nixpkgs
     ../modules/programs/coreutils
@@ -190,6 +235,7 @@ in
     ../modules/services/dhcpcd
     ../modules/services/keventd
     ../modules/services/mdevd
+    ../modules/services/nix-daemon
     ../modules/services/sysklogd
     ../modules/services/udev
     ../modules/system/activation
@@ -226,9 +272,10 @@ in
 
     networking.hostName = "finix";
 
+    # the last console= becomes /dev/console - prefer the screen over serial
     boot.kernelParams = [
-      "console=tty0"
       "console=ttyS0,115200"
+      "console=tty0"
     ];
 
     boot.initrd.kernelModules = lib.mkForce storeModules;
@@ -256,11 +303,18 @@ in
       # all filesystems are mounted by the initrd
     '';
 
-    # root shell on the console, no getty/login/pam needed
-    finit.ttys.console = {
-      device = "@console";
-      nologin = true;
-    };
+    # root shells on the screen and the serial port, no getty/login/pam needed
+    finit.ttys =
+      lib.genAttrs
+        [
+          "tty1"
+          "ttyS0"
+        ]
+        (device: {
+          inherit device;
+          nologin = true;
+          nowait = true;
+        });
 
     services.mdevd.enable = true;
     services.sysklogd.enable = true;
@@ -309,8 +363,53 @@ in
       config.programs.coreutils.package
       config.finit.package
       config.services.dhcpcd.package
+      config.services.nix-daemon.package
       pkgs.kmod
       pkgs.busybox
+    ];
+
+    # tls for busybox wget (and nix)
+    security.pki.installCACerts = true;
+
+    services.nix-daemon = {
+      enable = true;
+      package = nixStatic;
+      nrBuildUsers = 4;
+      settings.experimental-features = [
+        "nix-command"
+        "flakes"
+      ];
+    };
+
+    # mount a ram backed overlay over the read only squashfs store and register
+    # its contents in the nix database
+    finit.tasks.nix-store-setup = {
+      description = "setting up writable nix store";
+      runlevels = "S";
+      command = pkgs.writeShellScript "nix-store-setup" ''
+        set -e
+        export PATH=${
+          lib.makeBinPath [
+            config.programs.coreutils.package
+            pkgs.kmod
+            pkgs.util-linux
+            config.services.nix-daemon.package
+          ]
+        }
+
+        modprobe overlay
+        mkdir -p /nix/.rw-store/store /nix/.rw-store/work
+        mount -t overlay overlay \
+          -o lowerdir=/nix/store,upperdir=/nix/.rw-store/store,workdir=/nix/.rw-store/work \
+          /nix/store
+
+        nix-store --load-db < /nix/store/nix-path-registration
+      '';
+    };
+
+    finit.services.nix-daemon.conditions = lib.mkForce [
+      "service/syslogd/ready"
+      "task/nix-store-setup/success"
     ];
   };
 }

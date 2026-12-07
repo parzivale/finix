@@ -2,7 +2,10 @@
 #
 # usage:
 #   nix-build iso
-#   qemu-system-x86_64 -m 512 -cdrom result/iso/*.iso -nic user,model=virtio-net-pci
+#   qemu-system-x86_64 -m 2048 -cdrom result/iso/*.iso -nic user,model=virtio-net-pci
+#
+# 512MB of ram is enough to boot and reach the network, `nix run` and friends
+# keep everything they download in ram and evaluating nixpkgs needs ~1GB+
 {
   pkgs ?
     let
